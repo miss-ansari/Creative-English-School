@@ -1,0 +1,436 @@
+(() => {
+  'use strict';
+
+  const KEYS = {
+    draft: 'cesHomeworkPlanner.draft.v1',
+    settings: 'cesHomeworkPlanner.settings.v1',
+    templates: 'cesHomeworkPlanner.templates.v1',
+    records: 'cesHomeworkPlanner.records.v1',
+    theme: 'cesHomeworkPlanner.theme.v1'
+  };
+  const MAX_LECTURES = 8;
+
+  const DEFAULTS = {
+    settings: {
+      schoolName: 'Creative English School',
+      footerDetails: 'Near Gulli Wala Masjid,\nOpp. Shital Motors,\nSarkhej, Ahmedabad, Gujarat',
+      logo: 'assets/school-logo.png',
+      building: '',
+      primary: '#2f7ebc',
+      header: '#dbe8f3',
+      accent: '#f5b942'
+    },
+    templates: [
+      { id: 'sample-grade-5', name: 'Grade 5 Template', subjects: ['English', 'Mathematics', 'Science', 'Computer', 'GK'] }
+    ],
+    rows: [
+      { subject: 'English', classwork: 'Reading comprehension and vocabulary practice.', homework: 'Complete questions 1–5 in the workbook.' },
+      { subject: 'Mathematics', classwork: 'Introduction to fractions with examples.', homework: 'Solve Exercise 4.2, questions 1–8.' },
+      { subject: 'Science', classwork: 'Parts of a plant and their functions.', homework: 'Draw and label a flowering plant.' }
+    ]
+  };
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const safeParse = (value, fallback) => { try { return value ? JSON.parse(value) : fallback; } catch { return fallback; } };
+  const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+  const today = () => new Date().toISOString().slice(0, 10);
+  const filenameClass = value => (value || 'Class').replace(/\s+/g, '');
+  const escapeHtml = value => String(value ?? '').replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]);
+  const escapeXml = value => String(value ?? '').replace(/[<>&'"]/g, char => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' })[char]);
+  const formatDate = value => value ? new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'long', year: 'numeric' }).format(new Date(`${value}T00:00:00`)) : '—';
+
+  const storedSettings = safeParse(localStorage.getItem(KEYS.settings), {});
+  let settings = { ...DEFAULTS.settings, ...storedSettings };
+  if (!storedSettings.logo || storedSettings.logo === 'assets/default-logo.svg') settings.logo = DEFAULTS.settings.logo;
+  let templates = safeParse(localStorage.getItem(KEYS.templates), clone(DEFAULTS.templates));
+  let records = safeParse(localStorage.getItem(KEYS.records), []);
+  let saveTimer;
+  let previewModal;
+  let templateModal;
+  let activeRecordId = null;
+
+  const elements = {
+    form: $('#plannerForm'), date: $('#date'), day: $('#day'), className: $('#className'), division: $('#division'), teacher: $('#teacherName'),
+    rows: $('#lectureRows'), template: $('#templateSelect'), preview: $('#documentPreview'), saveStatus: $('#saveStatus'),
+    settingsForm: $('#settingsForm'), toast: $('#appToast'), loading: $('#loadingOverlay')
+  };
+
+  function init() {
+    previewModal = new bootstrap.Modal('#previewModal');
+    templateModal = new bootstrap.Modal('#templateModal');
+    applyTheme(localStorage.getItem(KEYS.theme) || 'light');
+    applySettings();
+    loadDraft();
+    renderTemplateOptions();
+    bindEvents();
+    updateEmptyState();
+    resizePreview();
+    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  function bindEvents() {
+    $('#addLecture').addEventListener('click', () => addRow());
+    elements.rows.addEventListener('click', handleRowAction);
+    elements.form.addEventListener('input', scheduleSave);
+    elements.form.addEventListener('change', event => { if (event.target === elements.date) syncDay(); scheduleSave(); });
+    elements.form.addEventListener('submit', event => { event.preventDefault(); if (validatePlanner()) openPreview(); });
+    $('#loadTemplate').addEventListener('click', loadTemplate);
+    $('#saveTemplate').addEventListener('click', () => { if (!getRows().length) return notify('Add at least one subject before saving a template.', false); $('#templateName').value = elements.className.value ? `${elements.className.value} Template` : ''; templateModal.show(); setTimeout(() => $('#templateName').focus(), 250); });
+    $('#confirmTemplate').addEventListener('click', saveCurrentTemplate);
+    $('#newSheet').addEventListener('click', newSheet);
+    $('#printButton').addEventListener('click', async () => { if (validatePlanner()) { buildPreview(); await waitForPreviewImages(); window.print(); } });
+    $('#modalPrint').addEventListener('click', async () => { await waitForPreviewImages(); window.print(); });
+    $('#downloadPdf').addEventListener('click', downloadPdf);
+    $('#downloadImage').addEventListener('click', downloadImage);
+    $('#wordButton').addEventListener('click', downloadWord);
+    $('#themeToggle').addEventListener('click', toggleTheme);
+    $('#homeButton').addEventListener('click', () => showView('planner'));
+    $$('.nav-action').forEach(button => button.addEventListener('click', () => showView(button.dataset.view)));
+    $('#recordSearch').addEventListener('input', renderRecords);
+    $('#recordsList').addEventListener('click', handleRecordAction);
+    elements.settingsForm.addEventListener('submit', saveSettings);
+    $('#resetSettings').addEventListener('click', resetSettings);
+    $('#logoUpload').addEventListener('change', event => readUpload(event, 'logo'));
+    $('#buildingUpload').addEventListener('change', event => readUpload(event, 'building'));
+    window.addEventListener('resize', resizePreview);
+    document.addEventListener('keydown', handleShortcuts);
+  }
+
+  function loadDraft() {
+    const draft = safeParse(localStorage.getItem(KEYS.draft), null);
+    const data = draft || { date: today(), day: '', className: '', division: 'Explorer', teacher: '', rows: clone(DEFAULTS.rows) };
+    activeRecordId = data.recordId || null;
+    elements.date.value = data.date || today();
+    elements.day.value = data.day || 'Monday';
+    elements.className.value = data.className || '';
+    elements.division.value = ['Inquirer', 'Explorer', 'Discoverer'].includes(data.division) ? data.division : 'Explorer';
+    elements.teacher.value = data.teacher || '';
+    elements.rows.innerHTML = '';
+    (draft ? (Array.isArray(data.rows) ? data.rows : []) : clone(DEFAULTS.rows)).forEach(addRow);
+    if (!data.day) syncDay();
+  }
+
+  function addRow(data = {}) {
+    if (elements.rows.children.length >= MAX_LECTURES) {
+      notify('A school day can contain a maximum of 8 lectures.', false);
+      return;
+    }
+    const fragment = $('#lectureRowTemplate').content.cloneNode(true);
+    const row = $('tr', fragment);
+    $('.subject-input', row).value = data.subject || '';
+    $('.classwork-input', row).value = data.classwork || '';
+    $('.homework-input', row).value = data.homework || '';
+    elements.rows.appendChild(fragment);
+    renumberRows();
+    updateEmptyState();
+    scheduleSave();
+    if (!data.subject && !data.classwork && !data.homework) $('.subject-input', elements.rows.lastElementChild).focus();
+  }
+
+  function handleRowAction(event) {
+    const row = event.target.closest('tr');
+    if (!row) return;
+    if (event.target.closest('.delete-row')) { row.remove(); renumberRows(); updateEmptyState(); scheduleSave(); notify('Lecture removed.'); }
+    if (event.target.closest('.duplicate-row')) {
+      if (elements.rows.children.length >= MAX_LECTURES) return notify('A school day can contain a maximum of 8 lectures.', false);
+      const data = rowData(row); row.after(createRowElement(data)); renumberRows(); updateEmptyState(); scheduleSave(); notify('Lecture duplicated.');
+    }
+  }
+
+  function createRowElement(data) {
+    const fragment = $('#lectureRowTemplate').content.cloneNode(true);
+    const row = $('tr', fragment);
+    $('.subject-input', row).value = data.subject;
+    $('.classwork-input', row).value = data.classwork;
+    $('.homework-input', row).value = data.homework;
+    return row;
+  }
+
+  function rowData(row) { return { subject: $('.subject-input', row).value.trim(), classwork: $('.classwork-input', row).value.trim(), homework: $('.homework-input', row).value.trim() }; }
+  function getRows() { return $$('tr', elements.rows).map(rowData).filter(row => row.subject || row.classwork || row.homework); }
+  function renumberRows() { $$('.row-number', elements.rows).forEach((cell, index) => { cell.textContent = index + 1; }); }
+  function updateEmptyState() {
+    const count = elements.rows.children.length;
+    $('#emptyState').classList.toggle('d-none', count > 0);
+    $('#addLecture').disabled = count >= MAX_LECTURES;
+    $('#lectureLimitText').textContent = count >= MAX_LECTURES ? 'All 8 lectures have been added' : `${count} of ${MAX_LECTURES} lectures added`;
+  }
+
+  function collectData() {
+    return { recordId: activeRecordId, date: elements.date.value, day: elements.day.value, className: elements.className.value, division: elements.division.value, teacher: elements.teacher.value.trim(), rows: getRows(), updatedAt: new Date().toISOString() };
+  }
+
+  function scheduleSave() {
+    elements.saveStatus.classList.add('saving');
+    $('span:last-child', elements.saveStatus).textContent = 'Saving changes…';
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveDraft, 450);
+  }
+
+  function saveDraft() {
+    localStorage.setItem(KEYS.draft, JSON.stringify(collectData()));
+    elements.saveStatus.classList.remove('saving');
+    $('span:last-child', elements.saveStatus).textContent = 'All changes saved';
+  }
+
+  function syncDay() {
+    if (!elements.date.value) return;
+    const day = new Intl.DateTimeFormat('en-US', { weekday: 'long' }).format(new Date(`${elements.date.value}T00:00:00`));
+    if ([...elements.day.options].some(option => option.value === day)) elements.day.value = day;
+  }
+
+  function validatePlanner() {
+    elements.form.classList.add('was-validated');
+    if (!elements.date.value || !elements.className.value) { notify('Please select a date and class.', false); (!elements.date.value ? elements.date : elements.className).focus(); return false; }
+    if (!getRows().length) { notify('Please add at least one lecture row.', false); $('#addLecture').focus(); return false; }
+    return true;
+  }
+
+  function renderTemplateOptions() {
+    const current = elements.template.value;
+    elements.template.innerHTML = '<option value="">Choose a saved template</option>' + templates.map(template => `<option value="${escapeHtml(template.id)}">${escapeHtml(template.name)}</option>`).join('');
+    elements.template.value = current;
+  }
+
+  function loadTemplate() {
+    const selected = templates.find(template => template.id === elements.template.value);
+    if (!selected) return notify('Choose a template to load.', false);
+    elements.rows.innerHTML = '';
+    selected.subjects.forEach(subject => addRow({ subject }));
+    notify(`${selected.name} loaded.`);
+  }
+
+  function saveCurrentTemplate() {
+    const name = $('#templateName').value.trim();
+    const subjects = getRows().map(row => row.subject).filter(Boolean);
+    if (!name || !subjects.length) return notify('Enter a template name and at least one subject.', false);
+    templates.push({ id: uid(), name, subjects });
+    localStorage.setItem(KEYS.templates, JSON.stringify(templates));
+    renderTemplateOptions();
+    templateModal.hide();
+    notify('Subject template saved.');
+  }
+
+  function archiveCurrent(data) {
+    const index = records.findIndex(record => record.id === activeRecordId);
+    const record = { ...data, id: activeRecordId || uid(), savedAt: new Date().toISOString() };
+    activeRecordId = record.id;
+    if (index >= 0) records[index] = record; else records.unshift(record);
+    records = records.slice(0, 250);
+    localStorage.setItem(KEYS.records, JSON.stringify(records));
+    saveDraft();
+  }
+
+  function openPreview() {
+    const data = collectData();
+    archiveCurrent(data);
+    buildPreview(data);
+    previewModal.show();
+    notify('Homework sheet saved to records.');
+  }
+
+  function paginateRows(rows) {
+    const pages = [];
+    for (let index = 0; index < rows.length; index += MAX_LECTURES) pages.push(rows.slice(index, index + MAX_LECTURES));
+    return pages.length ? pages : [[]];
+  }
+
+  function buildPreview(data = collectData()) {
+    const pages = paginateRows(data.rows);
+    elements.preview.innerHTML = pages.map((rows, pageIndex) => documentPage(data, rows, pageIndex, pages.length)).join('');
+    resizePreview();
+  }
+
+  function waitForPreviewImages() {
+    return Promise.all($$('img', elements.preview).map(image => image.complete && image.naturalWidth
+      ? Promise.resolve()
+      : new Promise(resolve => {
+          image.addEventListener('load', resolve, { once: true });
+          image.addEventListener('error', resolve, { once: true });
+        })));
+  }
+
+  function documentPage(data, rows, pageIndex, totalPages) {
+    const startNumber = paginateRows(data.rows).slice(0, pageIndex).reduce((sum, page) => sum + page.length, 0);
+    const logo = escapeHtml(settings.logo || DEFAULTS.settings.logo);
+    const footer = escapeHtml(settings.footerDetails).replace(/\n/g, '<br>');
+    return `<section class="doc-page" data-page="${pageIndex + 1}">
+      <div class="doc-top-stripe"></div>${settings.building ? `<img class="doc-watermark" src="${escapeHtml(settings.building)}" alt="">` : ''}
+      <header class="doc-header"><img class="doc-logo" src="${logo}" alt="School logo"><div class="doc-school"><h2>${escapeHtml(settings.schoolName)}</h2><p>Knowledge • Character • Excellence</p></div><img class="board-logo" src="assets/gujarat-board-logo.png" alt="Gujarat Secondary and Higher Secondary Education Board logo"></header>
+      <div class="doc-title"><h1>Daily Homework Planner</h1></div>
+      <div class="doc-meta"><div><small>Date</small><strong>${escapeHtml(formatDate(data.date))}</strong></div><div><small>Day</small><strong>${escapeHtml(data.day)}</strong></div><div><small>Class</small><strong>${escapeHtml(data.className)}</strong></div><div><small>Division</small><strong>${escapeHtml(data.division)}</strong></div></div>
+      <table class="doc-table"><thead><tr><th>No.</th><th>Subject</th><th>Classwork</th><th>Homework</th></tr></thead><tbody>${rows.map((row, index) => `<tr><td>${startNumber + index + 1}</td><td>${escapeHtml(row.subject)}</td><td>${escapeHtml(row.classwork)}</td><td>${escapeHtml(row.homework)}</td></tr>`).join('')}</tbody></table>
+      ${pageIndex === totalPages - 1 ? `<div class="doc-signatures"><div class="signature-box"><strong>${escapeHtml(data.teacher || 'Teacher')}</strong>Class Teacher</div></div>` : ''}
+      <footer class="doc-footer"><div><strong>${escapeHtml(settings.schoolName)}</strong>${footer}</div><div class="doc-page-number">Page ${pageIndex + 1} of ${totalPages}</div></footer>
+    </section>`;
+  }
+
+  async function downloadPdf() {
+    if (!validatePlanner()) return;
+    setLoading(true, 'Creating high-quality PDF…');
+    try {
+      buildPreview();
+      await waitForPreviewImages();
+      const { jsPDF } = window.jspdf;
+      const pages = $$('.doc-page', elements.preview);
+      let pdf;
+      for (let index = 0; index < pages.length; index++) {
+        const canvas = await html2canvas(pages[index], { scale: 2, useCORS: true, backgroundColor: '#ffffff', logging: false });
+        const pageHeight = Math.max(80, (canvas.height / canvas.width) * 210);
+        if (!pdf) pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [210, pageHeight], compress: true });
+        else pdf.addPage([210, pageHeight], 'portrait');
+        pdf.addImage(canvas.toDataURL('image/jpeg', .96), 'JPEG', 0, 0, 210, pageHeight, undefined, 'FAST');
+      }
+      pdf.save(`Homework_${filenameClass(elements.className.value)}_${elements.date.value}.pdf`);
+      notify('PDF downloaded successfully.');
+    } catch (error) { console.error(error); notify('PDF export failed. Please try again.', false); }
+    finally { setLoading(false); }
+  }
+
+  async function downloadImage() {
+    if (!validatePlanner()) return;
+    setLoading(true, 'Rendering print-quality image…');
+    try {
+      buildPreview();
+      await waitForPreviewImages();
+      const pages = $$('.doc-page', elements.preview);
+      const canvases = [];
+      for (const page of pages) canvases.push(await html2canvas(page, { scale: 2, useCORS: true, backgroundColor: '#ffffff', logging: false }));
+      const gap = 32;
+      const merged = document.createElement('canvas');
+      merged.width = Math.max(...canvases.map(canvas => canvas.width));
+      merged.height = canvases.reduce((sum, canvas) => sum + canvas.height, 0) + gap * (canvases.length - 1);
+      const context = merged.getContext('2d'); context.fillStyle = '#ffffff'; context.fillRect(0, 0, merged.width, merged.height);
+      let y = 0; canvases.forEach(canvas => { context.drawImage(canvas, 0, y); y += canvas.height + gap; });
+      const link = document.createElement('a'); link.download = `Homework_${filenameClass(elements.className.value)}_${elements.date.value}.png`; link.href = merged.toDataURL('image/png'); link.click();
+      notify('PNG downloaded successfully.');
+    } catch (error) { console.error(error); notify('Image export failed. Please try again.', false); }
+    finally { setLoading(false); }
+  }
+
+  async function downloadWord() {
+    if (!validatePlanner()) return;
+    setLoading(true, 'Building Word document…');
+    try {
+      const data = collectData(); archiveCurrent(data);
+      const zip = new JSZip();
+      zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`);
+      zip.folder('_rels').file('.rels', `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`);
+      zip.folder('word').file('styles.xml', wordStyles()).file('document.xml', wordDocument(data));
+      zip.folder('word').folder('_rels').file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`);
+      const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+      downloadBlob(blob, `Homework_${filenameClass(data.className)}_${data.date}.docx`);
+      notify('Word document downloaded.');
+    } catch (error) { console.error(error); notify('Word export failed. Please try again.', false); }
+    finally { setLoading(false); }
+  }
+
+  function wordStyles() {
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos"/><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/><w:color w:val="2F7EBC"/><w:sz w:val="36"/></w:rPr></w:style></w:styles>`;
+  }
+
+  function wordDocument(data) {
+    const paragraph = (text, bold = false) => `<w:p><w:r>${bold ? '<w:rPr><w:b/></w:rPr>' : ''}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p>`;
+    const cell = (text, width, shade = '') => `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${shade ? `<w:shd w:fill="${shade}"/>` : ''}</w:tcPr><w:p><w:r>${shade ? '<w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr>' : ''}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p></w:tc>`;
+    const row = (values, header = false) => `<w:tr>${cell(values[0], 500, header ? '2F7EBC' : '')}${cell(values[1], 1800, header ? '2F7EBC' : '')}${cell(values[2], 3500, header ? '2F7EBC' : '')}${cell(values[3], 3500, header ? '2F7EBC' : '')}</w:tr>`;
+    const table = `<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="AFC5D4"/><w:left w:val="single" w:sz="4" w:color="AFC5D4"/><w:bottom w:val="single" w:sz="4" w:color="AFC5D4"/><w:right w:val="single" w:sz="4" w:color="AFC5D4"/><w:insideH w:val="single" w:sz="4" w:color="AFC5D4"/><w:insideV w:val="single" w:sz="4" w:color="AFC5D4"/></w:tblBorders></w:tblPr>${row(['No.', 'Subject', 'Classwork', 'Homework'], true)}${data.rows.map((item, index) => row([index + 1, item.subject, item.classwork, item.homework])).join('')}</w:tbl>`;
+    const body = `<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>${escapeXml(settings.schoolName)}</w:t></w:r></w:p>${paragraph('DAILY HOMEWORK PLANNER', true)}${paragraph(`Date: ${formatDate(data.date)}     Day: ${data.day}     Class: ${data.className}     Division: ${data.division}`)}${table}${paragraph('')}${paragraph(`Class Teacher: ${data.teacher || '____________________'}`)}${paragraph(`${settings.schoolName} | ${settings.footerDetails.replace(/\n/g, ', ')}`)}`;
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="900" w:right="900" w:bottom="900" w:left="900"/></w:sectPr></w:body></w:document>`;
+  }
+
+  function downloadBlob(blob, filename) { const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = filename; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+
+  function renderRecords() {
+    const query = $('#recordSearch').value.trim().toLowerCase();
+    const filtered = records.filter(record => JSON.stringify(record).toLowerCase().includes(query));
+    $('#recordCount').textContent = `${filtered.length} record${filtered.length === 1 ? '' : 's'}`;
+    $('#recordsList').innerHTML = filtered.length ? filtered.map(record => {
+      const date = new Date(`${record.date}T00:00:00`);
+      return `<article class="record-card" data-id="${escapeHtml(record.id)}"><div class="record-date"><strong>${String(date.getDate()).padStart(2, '0')}</strong><small>${date.toLocaleString('en-US', { month: 'short' })}</small></div><div class="record-info"><h3>${escapeHtml(record.className)} · ${escapeHtml(record.division)}</h3><p>${escapeHtml(record.day)} · ${record.rows.length} lecture${record.rows.length === 1 ? '' : 's'}${record.teacher ? ` · ${escapeHtml(record.teacher)}` : ''}</p></div><div class="record-actions"><button class="btn btn-soft open-record" type="button">Open</button><button class="btn btn-soft duplicate-record" type="button">Copy</button><button class="btn btn-soft delete-record" type="button" aria-label="Delete record">Delete</button></div></article>`;
+    }).join('') : '<div class="no-records"><strong>No homework records found.</strong><p class="mb-0 mt-1">Sheets appear here after you preview or export them.</p></div>';
+  }
+
+  function handleRecordAction(event) {
+    const card = event.target.closest('.record-card'); if (!card) return;
+    const index = records.findIndex(record => record.id === card.dataset.id); if (index < 0) return;
+    if (event.target.closest('.delete-record')) { records.splice(index, 1); localStorage.setItem(KEYS.records, JSON.stringify(records)); renderRecords(); notify('Record deleted.'); return; }
+    const record = clone(records[index]);
+    if (event.target.closest('.duplicate-record')) { record.id = null; record.date = today(); }
+    activeRecordId = record.id;
+    localStorage.setItem(KEYS.draft, JSON.stringify(record));
+    loadDraft(); showView('planner'); notify(event.target.closest('.duplicate-record') ? 'Copy opened as a new sheet.' : 'Saved sheet opened.');
+  }
+
+  function showView(name) {
+    $$('.app-view').forEach(view => view.classList.add('d-none'));
+    $(`#${name}View`).classList.remove('d-none');
+    $$('.nav-action').forEach(button => button.classList.toggle('active', button.dataset.view === name));
+    if (name === 'records') renderRecords();
+    if (name === 'settings') populateSettingsForm();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function newSheet() {
+    const current = collectData();
+    if (current.date && current.className && current.rows.length) archiveCurrent(current);
+    activeRecordId = null;
+    elements.date.value = today(); syncDay(); elements.className.value = ''; elements.division.value = 'Explorer';
+    elements.rows.innerHTML = ''; addRow(); elements.form.classList.remove('was-validated'); saveDraft(); notify('New sheet ready. Your previous sheet is safe in Records.');
+  }
+
+  function populateSettingsForm() {
+    $('#schoolName').value = settings.schoolName; $('#footerDetails').value = settings.footerDetails;
+    $('#primaryColor').value = settings.primary; $('#headerColor').value = settings.header; $('#accentColor').value = settings.accent;
+    $('#logoPreview').src = settings.logo || DEFAULTS.settings.logo; $('#buildingPreview').src = settings.building || DEFAULTS.settings.logo;
+  }
+
+  function saveSettings(event) {
+    event.preventDefault();
+    settings = { ...settings, schoolName: $('#schoolName').value.trim() || DEFAULTS.settings.schoolName, footerDetails: $('#footerDetails').value.trim(), primary: $('#primaryColor').value, header: $('#headerColor').value, accent: $('#accentColor').value };
+    localStorage.setItem(KEYS.settings, JSON.stringify(settings)); applySettings(); notify('School settings saved.');
+  }
+
+  function resetSettings() { settings = clone(DEFAULTS.settings); localStorage.setItem(KEYS.settings, JSON.stringify(settings)); applySettings(); populateSettingsForm(); notify('Default settings restored.'); }
+
+  function readUpload(event, key) {
+    const file = event.target.files[0]; if (!file) return;
+    if (!file.type.startsWith('image/')) return notify('Please choose an image file.', false);
+    if (file.size > 2.5 * 1024 * 1024) return notify('Please choose an image smaller than 2.5 MB.', false);
+    const reader = new FileReader(); reader.onload = () => { settings[key] = reader.result; $(`#${key}Preview`).src = reader.result; }; reader.readAsDataURL(file);
+  }
+
+  function applySettings() {
+    document.documentElement.style.setProperty('--primary', settings.primary);
+    document.documentElement.style.setProperty('--primary-rgb', hexToRgb(settings.primary).join(', '));
+    document.documentElement.style.setProperty('--primary-dark', darken(settings.primary, .22));
+    document.documentElement.style.setProperty('--header-bg', settings.header);
+    document.documentElement.style.setProperty('--accent', settings.accent);
+    $('#headerSchoolName').textContent = settings.schoolName; $('#headerLogo').src = settings.logo || DEFAULTS.settings.logo;
+  }
+
+  function hexToRgb(hex) { const clean = hex.replace('#', ''); return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)]; }
+  function darken(hex, amount) { return `#${hexToRgb(hex).map(value => Math.max(0, Math.round(value * (1 - amount))).toString(16).padStart(2, '0')).join('')}`; }
+  function applyTheme(theme) { document.documentElement.setAttribute('data-bs-theme', theme); $('#themeToggle').textContent = theme === 'dark' ? '☀' : '☾'; localStorage.setItem(KEYS.theme, theme); }
+  function toggleTheme() { applyTheme(document.documentElement.getAttribute('data-bs-theme') === 'dark' ? 'light' : 'dark'); }
+
+  function handleShortcuts(event) {
+    if (event.altKey && event.key.toLowerCase() === 'n') { event.preventDefault(); addRow(); }
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); if (validatePlanner()) openPreview(); }
+    if (event.key === 'Escape' && !document.querySelector('.modal.show')) showView('planner');
+  }
+
+  function resizePreview() {
+    const sheet = $('.a4-sheet'); if (!sheet) return;
+    if (window.innerWidth < 830) {
+      const available = Math.max(280, window.innerWidth - 50); const scale = Math.min(1, available / 794);
+      sheet.style.transform = `scale(${scale})`; sheet.style.marginBottom = `${-(1 - scale) * sheet.scrollHeight}px`;
+    } else { sheet.style.transform = ''; sheet.style.marginBottom = ''; }
+  }
+
+  function setLoading(show, text = '') { elements.loading.classList.toggle('d-none', !show); if (text) $('#loadingText').textContent = text; }
+  function notify(message, success = true) { $('#toastMessage').textContent = message; $('.toast-mark').textContent = success ? '✓' : '!'; $('.toast-mark').style.background = success ? 'var(--success)' : 'var(--danger)'; bootstrap.Toast.getOrCreateInstance(elements.toast, { delay: 2800 }).show(); }
+
+  init();
+})();
